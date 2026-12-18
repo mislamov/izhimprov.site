@@ -1622,11 +1622,38 @@ function stepSummary(total, complete) {
   return '<h2 class="statement" id="statement" tabindex="-1">Все карточки пройдены</h2><p>Можешь продолжить или вернуться к ответам и изменить их.</p>';
 }
 
-const MAX_FORMULATION_SCORE = 5;
+const WEIGHTS_KEY = KEY + "_weights";
+const STANDARD_WEIGHTS = { agree: 0, respond: 2, unsure: 0, facts: 3, violation: 1, intent: 0 };
 
-function calculateRanking() {
+function loadRankingWeights() {
+  const weights = { ...STANDARD_WEIGHTS };
+  try {
+    const saved = JSON.parse(localStorage.getItem(WEIGHTS_KEY));
+    for (const key of Object.keys(weights)) {
+      if (Number.isSafeInteger(saved?.[key]) && saved[key] >= 0) weights[key] = saved[key];
+    }
+  } catch {
+    // Use standard weights when saved settings are unavailable.
+  }
+  return weights;
+}
+
+function saveRankingWeights(weights) {
+  try {
+    localStorage.setItem(WEIGHTS_KEY, JSON.stringify(weights));
+  } catch {
+    warning.hidden = false;
+  }
+}
+
+function maxFormulationScore(weights) {
+  return weights.agree + Math.max(weights.respond, weights.unsure) +
+    Math.max(weights.facts, weights.violation, weights.intent);
+}
+
+function calculateRanking(weights) {
   const [understanding, emotion, evidence] = state.answers;
-  const evidencePoints = { facts: 3, violation: 1, intent: 0 };
+  const maxFormulation = maxFormulationScore(weights);
   return VALUES.map(({ name, items }, valueIndex) => {
     let understood = 0;
     let responded = 0;
@@ -1644,32 +1671,33 @@ function calculateRanking() {
         return { ...formulation, status: "не прошла первый фильтр" };
       }
       understood++;
+      formulation.score = weights.agree;
       if (response !== "respond" && response !== "unsure") {
         return { ...formulation, status: "не прошла фильтр отклика" };
       }
 
       responded++;
       if (fact === "facts" || fact === "violation") supported++;
-      formulation.score = (response === "respond" ? 2 : 0) + (evidencePoints[fact] ?? 0);
+      formulation.score += weights[response] + (weights[fact] ?? 0);
       return formulation;
     });
     const score = formulations.reduce((sum, formulation) => sum + formulation.score, 0);
-    const maxScore = items.length * MAX_FORMULATION_SCORE;
-    return { name, score, maxScore, understood, responded, supported, formulations };
+    const maxScore = items.length * maxFormulation;
+    return { name, score, maxScore, maxFormulation, understood, responded, supported, formulations };
   }).sort((a, b) => b.score - a.score);
 }
 
-function rankingRow(row, inSupportZone) {
-  const { name, score, maxScore, understood, responded, supported, formulations } = row;
+function rankingRow(row, inSupportZone, openRows) {
+  const { name, score, maxScore, maxFormulation, understood, responded, supported, formulations } = row;
   const details = formulations.map(({ id, response, fact, score, status }) => `
     <li>
-      <p><strong>${escapeHtml(statement(id))}</strong> · ${score} из ${MAX_FORMULATION_SCORE}</p>
+      <p><strong>${escapeHtml(statement(id))}</strong> · ${score} из ${maxFormulation}</p>
       ${response ? `<div>Шаг 2. ${answerLabelHtml(1, id, response)}</div>` : ""}
       ${fact ? `<div>Шаг 3. ${answerLabelHtml(2, id, fact)}</div>` : ""}
       ${status ? `<div class="muted">${status}</div>` : ""}
     </li>`).join("");
   return `<li class="result ${inSupportZone ? "support" : ""}">
-    <details>
+    <details${openRows.has(name) ? " open" : ""}>
       <summary><span class="row-top"><span class="ranking-name">${escapeHtml(name)}</span><strong>${score} из ${maxScore}</strong></span></summary>
       <ol>${details}</ol>
     </details>
@@ -1723,31 +1751,52 @@ async function copyText(text, button) {
   }
 }
 
-function renderRanking() {
-  const rows = calculateRanking();
+function renderRankingResults(weights) {
+  const container = document.getElementById("ranking-results");
+  const openRows = new Set([...container.querySelectorAll(".ranking details[open] .ranking-name")].map(el => el.textContent));
+  const lowOpen = container.querySelector("#low-scores")?.open;
+  const rows = calculateRanking(weights);
   const ranking = rows.filter(row => row.score >= 2);
   const lowScores = rows.filter(row => row.score < 2);
   const supportCount = Math.max(5, ranking.filter(row => row.score === ranking[0]?.score).length);
   const support = ranking.slice(0, supportCount);
   const rest = ranking.slice(supportCount);
-  screen.innerHTML = `
-    <section aria-labelledby="screen-title">
-      <h1 id="screen-title" tabindex="-1">Твой рейтинг ценностей</h1>
-      <p>Рейтинг подсказывает, с какими ценностями можно поработать дальше. Твои баллы говорят только об ответах в этом упражнении.</p>
-      <p class="result">«Есть конкретные факты» — +3, «Был случай нарушения» — +1, «Да, отзывается» — +2. «Слабо или не уверен(а)», «Только намерения» и понимание дают 0 баллов. Максимум — 5 баллов на формулировку и 15 на ценность (3 формулировки × 5).</p>
+  const maximum = maxFormulationScore(weights);
+  container.innerHTML = `
+      <p class="result">«Согласен» — +${weights.agree}, «Да, отзывается» — +${weights.respond}, «Слабо или не уверен(а)» — +${weights.unsure}, «Есть конкретные факты» — +${weights.facts}, «Был случай нарушения» — +${weights.violation}, «Только намерения» — +${weights.intent}. «Не понятно» — 0. Максимум — ${maximum} баллов на формулировку и ${maximum * 3} на ценность (3 формулировки × ${maximum}).</p>
       ${support.length ? `
         <h2>Твоя опорная зона</h2>
-        <ol class="ranking" aria-label="Твоя опорная зона">${support.map(row => rankingRow(row, true)).join("")}</ol>
+        <ol class="ranking" aria-label="Твоя опорная зона">${support.map(row => rankingRow(row, true, openRows)).join("")}</ol>
         ${rest.length ? '<h2>Остальные ценности в рейтинге</h2>' : ""}
-        ${rest.length ? `<ol class="ranking" start="${support.length + 1}" aria-label="Остальные ценности">${rest.map(row => rankingRow(row, false)).join("")}</ol>` : ""}
+        ${rest.length ? `<ol class="ranking" start="${support.length + 1}" aria-label="Остальные ценности">${rest.map(row => rankingRow(row, false, openRows)).join("")}</ol>` : ""}
       ` : '<p class="result">По этим ответам основной рейтинг пока пуст. Можно вернуться к карточкам или оставить всё как есть.</p>'}
       ${lowScores.length ? `
-        <details class="result">
+        <details class="result" id="low-scores"${lowOpen ? " open" : ""}>
           <summary>Мало подтверждений — баллы 0-1</summary>
           <p>Эти ценности пока не получили фактов. Это рабочая картина сейчас, а не оценка личности. К ним можно вернуться позже.</p>
           <ul>${lowScores.map(({ name, score }) => `<li>${escapeHtml(name)} — ${score}</li>`).join("")}</ul>
         </details>
-      ` : ""}
+      ` : ""}`;
+}
+
+function renderRanking() {
+  let weights = loadRankingWeights();
+  screen.innerHTML = `
+    <section aria-labelledby="screen-title">
+      <h1 id="screen-title" tabindex="-1">Твой рейтинг ценностей</h1>
+      <p>Рейтинг подсказывает, с какими ценностями можно поработать дальше. Твои баллы говорят только об ответах в этом упражнении.</p>
+      <details class="result" id="ranking-weights">
+        <summary>Эксперимент: настрой формулу</summary>
+        <p class="muted">Временный эксперимент. Веса — целые неотрицательные числа.</p>
+        ${FILTERS.map(filter => `<fieldset>
+          <legend>${filter.title}</legend>
+          ${filter.options.filter(([key]) => Object.hasOwn(STANDARD_WEIGHTS, key)).map(([key, label]) =>
+            `<p><label>${label} <input type="number" min="0" step="1" required data-weight="${key}" value="${weights[key]}" style="width: 7rem; max-width: 100%; font: inherit;"></label></p>`
+          ).join("")}
+        </fieldset>`).join("")}
+        <p><button type="button" id="reset-weights">Вернуть стандартные веса</button></p>
+      </details>
+      <div id="ranking-results"></div>
       <div class="navigation" aria-label="Переход к этапам">
         <button type="button" id="review-understanding">К пониманию</button>
         <button type="button" id="review-emotion">К отклику</button>
@@ -1757,6 +1806,26 @@ function renderRanking() {
     ${renderUnclearItems()}
     <!-- Следующие задания: добавить отдельную секцию и подключить её к SCREENS. -->
     <section class="future muted" aria-label="Следующие задания">Дальше — задания по работе с этими ценностями</section>`;
+  const weightFields = [...document.querySelectorAll("#ranking-weights input[data-weight]")];
+  function updateResults() {
+    saveRankingWeights(weights);
+    renderRankingResults(weights);
+  }
+  for (const field of weightFields) {
+    field.oninput = () => {
+      const value = field.valueAsNumber;
+      if (!Number.isSafeInteger(value) || value < 0) return;
+      weights[field.dataset.weight] = value;
+      updateResults();
+    };
+    field.onchange = () => { field.value = weights[field.dataset.weight]; };
+  }
+  document.getElementById("reset-weights").onclick = () => {
+    weights = { ...STANDARD_WEIGHTS };
+    for (const field of weightFields) field.value = weights[field.dataset.weight];
+    updateResults();
+  };
+  renderRankingResults(weights);
   const copy = document.getElementById("copy-feedback");
   if (copy) copy.onclick = copyFeedback;
   document.getElementById("review-understanding").onclick = () => changeStep(1);
