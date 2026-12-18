@@ -1623,7 +1623,7 @@ function stepSummary(total, complete) {
 }
 
 const WEIGHTS_KEY = KEY + "_weights";
-const STANDARD_WEIGHTS = { agree: 0, respond: 2, unsure: 0, facts: 3, violation: 1, intent: 0 };
+const STANDARD_WEIGHTS = { agree: 0, respond: 2, unsure: 0, facts: 3, violation: 1, intent: 0, penalty: 0 };
 
 function loadRankingWeights() {
   const weights = { ...STANDARD_WEIGHTS };
@@ -1667,6 +1667,9 @@ function calculateRanking(weights) {
       if ([understanding[id], response, fact].includes("unclear")) {
         return { ...formulation, status: "не поняли формулировку" };
       }
+      if (understanding[id] === "skip") {
+        return { ...formulation, score: -weights.penalty, status: `не прошла первый фильтр (штраф ${weights.penalty} баллов)` };
+      }
       if (understanding[id] !== "agree") {
         return { ...formulation, status: "не прошла первый фильтр" };
       }
@@ -1692,6 +1695,7 @@ function rankingRow(row, inSupportZone, openRows) {
   const details = formulations.map(({ id, response, fact, score, status }) => `
     <li>
       <p><strong>${escapeHtml(statement(id))}</strong> · ${score} из ${maxFormulation}</p>
+      ${state.answers[0][id] ? `<div>Шаг 1. ${answerLabelHtml(0, id, state.answers[0][id])}</div>` : ""}
       ${response ? `<div>Шаг 2. ${answerLabelHtml(1, id, response)}</div>` : ""}
       ${fact ? `<div>Шаг 3. ${answerLabelHtml(2, id, fact)}</div>` : ""}
       ${status ? `<div class="muted">${status}</div>` : ""}
@@ -1701,7 +1705,7 @@ function rankingRow(row, inSupportZone, openRows) {
       <summary><span class="row-top"><span class="ranking-name">${escapeHtml(name)}</span><strong>${score} из ${maxScore}</strong></span></summary>
       <ol>${details}</ol>
     </details>
-    <meter min="0" max="${maxScore}" value="${score}" aria-label="${escapeHtml(name)}, баллы из ${maxScore}"></meter>
+    <meter min="0" max="${maxScore}" value="${Math.max(0, score)}" aria-label="${escapeHtml(name)}, баллы из ${maxScore}"></meter>
     <p class="muted">Формулировки, прошедшие фильтры · Понимание ${understood} · Отклик ${responded} · Факты ${supported}</p>
   </li>`;
 }
@@ -1757,13 +1761,13 @@ function renderRankingResults(weights) {
   const lowOpen = container.querySelector("#low-scores")?.open;
   const rows = calculateRanking(weights);
   const ranking = rows.filter(row => row.score >= 2);
-  const lowScores = rows.filter(row => row.score < 2);
+  const lowScores = rows.filter(row => row.score <= 1);
   const supportCount = Math.max(5, ranking.filter(row => row.score === ranking[0]?.score).length);
   const support = ranking.slice(0, supportCount);
   const rest = ranking.slice(supportCount);
   const maximum = maxFormulationScore(weights);
   container.innerHTML = `
-      <p class="result">«Согласен» — +${weights.agree}, «Да, отзывается» — +${weights.respond}, «Слабо или не уверен(а)» — +${weights.unsure}, «Есть конкретные факты» — +${weights.facts}, «Был случай нарушения» — +${weights.violation}, «Только намерения» — +${weights.intent}. «Не понятно» — 0. Максимум — ${maximum} баллов на формулировку и ${maximum * 3} на ценность (3 формулировки × ${maximum}).</p>
+      <p class="result">«Согласен» — +${weights.agree}, «Да, отзывается» — +${weights.respond}, «Слабо или не уверен(а)» — +${weights.unsure}, «Есть конкретные факты» — +${weights.facts}, «Был случай нарушения» — +${weights.violation}, «Только намерения» — +${weights.intent}. «Не понятно» — 0. Из суммы баллов формулировок вычитается ${weights.penalty} за каждый ответ «Не про меня» на первом шаге. Максимум при прохождении всех фильтров — ${maximum} баллов на формулировку и ${maximum * 3} на ценность (3 формулировки × ${maximum}). Минимум — ${-weights.penalty} на формулировку и ${-weights.penalty * 3} на ценность.</p>
       ${support.length ? `
         <h2>Твоя опорная зона</h2>
         <ol class="ranking" aria-label="Твоя опорная зона">${support.map(row => rankingRow(row, true, openRows)).join("")}</ol>
@@ -1772,9 +1776,9 @@ function renderRankingResults(weights) {
       ` : '<p class="result">По этим ответам основной рейтинг пока пуст. Можно вернуться к карточкам или оставить всё как есть.</p>'}
       ${lowScores.length ? `
         <details class="result" id="low-scores"${lowOpen ? " open" : ""}>
-          <summary>Мало подтверждений — баллы 0-1</summary>
-          <p>Эти ценности пока не получили фактов. Это рабочая картина сейчас, а не оценка личности. К ним можно вернуться позже.</p>
-          <ul>${lowScores.map(({ name, score }) => `<li>${escapeHtml(name)} — ${score}</li>`).join("")}</ul>
+          <summary>Мало подтверждений — 1 балл и меньше</summary>
+          <p>У этих ценностей низкий итоговый балл с учётом выбранных весов и штрафов. К ним можно вернуться позже.</p>
+          <ul class="ranking" aria-label="Мало подтверждений">${lowScores.map(row => rankingRow(row, false, openRows)).join("")}</ul>
         </details>
       ` : ""}`;
 }
@@ -1794,6 +1798,7 @@ function renderRanking() {
             `<p><label>${label} <input type="number" min="0" step="1" required data-weight="${key}" value="${weights[key]}" style="width: 7rem; max-width: 100%; font: inherit;"></label></p>`
           ).join("")}
         </fieldset>`).join("")}
+        <p><label>Минус N баллов за каждый вопрос, не прошедший первый фильтр <input type="number" min="0" step="1" required data-weight="penalty" value="${weights.penalty}" style="width: 7rem; max-width: 100%; font: inherit;"></label></p>
         <p><button type="button" id="reset-weights">Вернуть стандартные веса</button></p>
       </details>
       <div id="ranking-results"></div>
